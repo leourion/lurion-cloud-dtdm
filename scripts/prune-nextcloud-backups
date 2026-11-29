@@ -1,0 +1,55 @@
+#!/bin/bash
+set -Eeuo pipefail
+export LC_ALL=C
+
+MODE="${1:-preview}"
+[[ "$MODE" == preview || "$MODE" == apply ]] || exit 1
+
+prune() {
+    local base="$1" keep="$2" mode="$3"
+    local candidate name excess i
+    local -a backups=()
+
+    case "$base" in
+        /var/backups/nextcloud|/home/chuyenadmin/backups/nextcloud) ;;
+        *) echo "Invalid backup directory"; return 1 ;;
+    esac
+
+    [[ -d "$base" && ! -L "$base" ]] || return 1
+    [[ "$(readlink -f "$base")" == "$base" ]] || return 1
+
+    for candidate in "$base"/*; do
+        name="${candidate##*/}"
+        [[ "$name" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || continue
+        [[ -d "$candidate" && ! -L "$candidate" ]] || continue
+        [[ -f "$candidate/COMPLETE" ]] || continue
+        [[ -f "$candidate/SHA256SUMS" ]] || continue
+        backups+=("$candidate")
+    done
+
+    echo "$base: ${#backups[@]} completed backups; keep $keep"
+    excess=$((${#backups[@]} - keep))
+
+    for ((i=0; i<excess; i++)); do
+        candidate="${backups[$i]}"
+        echo "$mode: remove $candidate"
+        if [[ "$mode" == apply ]]; then
+            rm -rf -- "$candidate"
+        fi
+    done
+    return 0
+}
+
+{
+    declare -f prune
+    printf 'prune /home/chuyenadmin/backups/nextcloud 3 %s\n' "$MODE"
+} | ssh \
+    -o BatchMode=yes \
+    -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=yes \
+    -o ConnectTimeout=10 \
+    -o UserKnownHostsFile=/home/chuyenadmin/.ssh/known_hosts \
+    -i /home/chuyenadmin/.ssh/id_ed25519_nextcloud_backup \
+    chuyenadmin@192.168.174.30 'bash -s'
+
+prune /var/backups/nextcloud 1 "$MODE"

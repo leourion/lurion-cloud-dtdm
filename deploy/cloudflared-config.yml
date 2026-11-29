@@ -1,0 +1,9 @@
+tunnel: d16513d8-1230-49ed-b208-35c6a124e885
+credentials-file: /etc/cloudflared/d16513d8-1230-49ed-b208-35c6a124e885.json
+
+ingress:
+  - hostname: drive.lurion.id.vn
+    service: http://127.0.0.1:8090
+  - hostname: status.lurion.id.vn
+    service: http://127.0.0.1:8091
+  - service: http_status:404

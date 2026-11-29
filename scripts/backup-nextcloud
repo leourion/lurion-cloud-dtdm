@@ -1,0 +1,99 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 077
+
+exec 9>/run/lock/backup-nextcloud.lock
+flock -n 9 || { echo "Another backup is running"; exit 1; }
+
+cd /opt/nextcloud
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+BACKUP="/var/backups/nextcloud/$STAMP"
+REMOTE="chuyenadmin@192.168.174.30"
+DEST="/home/chuyenadmin/backups/nextcloud/$STAMP"
+
+SSH_OPTS=(
+  -o BatchMode=yes
+  -o IdentitiesOnly=yes
+  -o ConnectTimeout=10
+  -o StrictHostKeyChecking=yes
+  -o UserKnownHostsFile=/home/chuyenadmin/.ssh/known_hosts
+  -i /home/chuyenadmin/.ssh/id_ed25519_nextcloud_backup
+)
+
+dc() { docker compose "$@"; }
+
+RESUME=0
+cleanup() {
+  RESULT=$?
+  trap - EXIT
+  if [ "$RESUME" -eq 1 ]; then
+    dc start app || RESULT=1
+    dc exec -T -u www-data app php occ maintenance:mode --off || RESULT=1
+    dc start cron || RESULT=1
+  fi
+  if [ "$RESULT" -ne 0 ]; then
+    echo "BACKUP_FAILED: check errors above; local files: $BACKUP"
+  fi
+  exit "$RESULT"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+ssh "${SSH_OPTS[@]}" "$REMOTE" \
+  "test -w /home/chuyenadmin/backups/nextcloud"
+
+mkdir -p "$BACKUP"
+APP_ID=$(dc ps -q app)
+test -n "$APP_ID"
+IMAGE_ID=$(docker inspect --format '{{.Image}}' "$APP_ID")
+docker image inspect "$IMAGE_ID" > "$BACKUP/image.json"
+
+RESUME=1
+dc exec -T -u www-data app php occ maintenance:mode --on
+dc stop cron app
+
+echo "Backing up PostgreSQL..."
+source /opt/nextcloud/.env
+PGPASSWORD="$POSTGRES_PASSWORD" pg_dump \
+  -h 10.10.20.11 -U nextcloud_app -d nextcloud_db \
+  -w -Fc -f "$BACKUP/nextcloud_db.dump"
+unset POSTGRES_PASSWORD NEXTCLOUD_ADMIN_PASSWORD
+
+pg_restore --list "$BACKUP/nextcloud_db.dump" \
+  > "$BACKUP/database-contents.txt"
+
+echo "Backing up Nextcloud files..."
+docker run --rm --network none \
+  --volumes-from "$APP_ID":ro \
+  --entrypoint tar "$IMAGE_ID" \
+  -C /var/www/html -czf - . \
+  > "$BACKUP/nextcloud-files.tar.gz"
+
+tar -tzf "$BACKUP/nextcloud-files.tar.gz" >/dev/null
+
+tar -czf "$BACKUP/deployment.tar.gz" -C / \
+  opt/nextcloud/compose.yaml \
+  opt/nextcloud/.env \
+  etc/nginx/sites-available/nextcloud \
+  etc/cloudflared
+
+dc start app
+dc exec -T -u www-data app php occ maintenance:mode --off
+dc start cron
+RESUME=0
+
+cd "$BACKUP"
+sha256sum nextcloud_db.dump nextcloud-files.tar.gz \
+  deployment.tar.gz image.json database-contents.txt > SHA256SUMS
+
+echo "Transferring backup..."
+ssh "${SSH_OPTS[@]}" "$REMOTE" "mkdir -m 700 '$DEST'"
+scp "${SSH_OPTS[@]}" ./* "$REMOTE:$DEST/"
+
+ssh "${SSH_OPTS[@]}" "$REMOTE" \
+  "cd '$DEST' && sha256sum -c SHA256SUMS && touch COMPLETE"
+
+touch "$BACKUP/COMPLETE"
+/usr/local/sbin/prune-nextcloud-backups apply
+echo "BACKUP_OK: $DEST"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Backup Nextcloud to data VPS
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/backup-nextcloud
+TimeoutStartSec=1h
+UMask=0077
